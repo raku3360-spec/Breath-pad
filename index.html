@@ -54,7 +54,7 @@ input[type=range]{width:100%;accent-color:var(--red)}
  <div class="card"><h2>ZONES</h2>
   <div class="seg" id="nseg"></div>
   <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">
-   <div class="seg" id="aseg"><button data-ax="gamma">左右</button><button data-ax="beta">前後</button></div>
+   <span style="color:var(--gr);font-size:12px;align-self:center">左右の傾き（gamma）のみ使用</span>
    <button class="btn" data-a="zero">中心リセット</button><button class="btn" data-a="even">均等分割</button></div>
   <div class="row"><span>角度 最小</span><input type="range" data-a="min" min="-90" max="0"><output id="o-min"></output></div>
   <div class="row"><span>角度 最大</span><input type="range" data-a="max" min="0" max="90"><output id="o-max"></output></div>
@@ -64,9 +64,10 @@ input[type=range]{width:100%;accent-color:var(--red)}
   <div class="row"><button class="btn" data-a="cal">ノイズ校正（静かに1.5秒）</button></div>
   <div class="row"><span>しきい値 dB</span><input type="range" data-a="thr" min="0" max="20" step=".5"><output id="o-thr"></output></div>
   <div class="row"><span>感度</span><input type="range" data-a="sens" min=".4" max="2.5" step=".05"><output id="o-sens"></output></div>
-  <div class="row"><span>HPF Hz</span><input type="range" data-a="hp" min="1000" max="6000" step="100"><output id="o-hp"></output></div>
+  <div class="row"><span>擦れ帯域 下限Hz</span><input type="range" data-a="hp" min="1000" max="6000" step="100"><output id="o-hp"></output></div>
+  <div class="row"><span>風圧(低域)比重</span><input type="range" data-a="lw" min="0" max="1" step=".05"><output id="o-lw"></output></div>
   <div class="row"><span>なめらかさ</span><input type="range" data-a="sm" min="0" max="1" step=".05"><output id="o-sm"></output></div>
-  <div id="fl" style="font-size:12px;color:var(--gr)"></div>
+  <div id="fl" style="font-size:12px;color:var(--gr)"></div><div id="lv" style="font-size:12px;color:var(--gr);font-variant-numeric:tabular-nums"></div>
  </div>
 </div>
 
@@ -77,14 +78,14 @@ const Q={maj:['',[0,4,7]],min:['m',[0,3,7]],maj7:['maj7',[0,4,7,11]],min7:['m7',
 const IV=['基本形','第1転回','第2転回','第3転回','オープン'];
 const DZ=[[0,'maj7',0],[9,'min7',0],[5,'maj7',1],[7,'sus4',0],[4,'min7',0],[2,'min7',1],[11,'m7b5',0],[0,'add9',2]];
 const hx=h=>{const a=.6*.45,f=n=>{const k=(n+h/30)%12;return Math.round(255*(.55-a*Math.max(-1,Math.min(k-3,9-k,1))))};return'#'+[f(0),f(8),f(4)].map(v=>v.toString(16).padStart(2,'0')).join('')};
-let S={n:4,axis:'gamma',min:-45,max:45,off:0,b:[],z:DZ.map((d,i)=>({root:d[0],q:d[1],inv:d[2],col:hx((i*47+215)%360)})),thr:6,sens:1,hp:2500,sm:.5,floor:-80};
+let S={n:4,min:-45,max:45,off:0,b:[],z:DZ.map((d,i)=>({root:d[0],q:d[1],inv:d[2],col:hx((i*47+215)%360)})),thr:6,sens:1,hp:2500,sm:.5,lw:.5,floor:-80,floorL:-80};
 try{Object.assign(S,JSON.parse(localStorage.getItem('bpad1')||'{}'))}catch(e){}
 const even=()=>{S.b=[];for(let i=1;i<S.n;i++)S.b.push(Math.round(S.min+(S.max-S.min)*i/S.n))};
 if(S.b.length!==S.n-1)even();
 const save=()=>{try{localStorage.setItem('bpad1',JSON.stringify(S))}catch(e){}};
 
 /* ---------- state ---------- */
-let ac,master,lp,comp,out,mic,hpf,an2,voices=[],started=false,sensor=false,ang=0,cur=0,env=0,raw=0,hold=0,gate=false,manual=0,calS=null,calT=0,cr=[35,43,69];
+let ac,master,lp,comp,out,mic,hpf,an2,voices=[],started=false,sensor=false,ang=0,cur=0,env=0,raw=0,hold=0,hang=0,gate=false,manual=0,nfH=null,nfL=null,prev=null,impact=0,fr=0,calS=null,calT=0,cr=[35,43,69];
 const nd=document.createElement('i');nd.id='nd';
 
 /* ---------- voicing ---------- */
@@ -115,26 +116,38 @@ async function initAudio(){
 function setChord(i,now){const m=voicing(S.z[i]);voices.forEach((os,v)=>os.forEach(o=>{const f=440*Math.pow(2,(m[v]-69)/12);now?o.frequency.value=f:o.frequency.setTargetAtTime(f,ac.currentTime,.14)}))}
 async function initMic(){
  const st=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
- mic=ac.createMediaStreamSource(st);hpf=ac.createBiquadFilter();hpf.type='highpass';hpf.frequency.value=S.hp;hpf.Q.value=.7;
- an2=ac.createAnalyser();an2.fftSize=2048;an2.smoothingTimeConstant=.25;mic.connect(hpf);hpf.connect(an2);
+ mic=ac.createMediaStreamSource(st);
+ an2=ac.createAnalyser();an2.fftSize=2048;an2.smoothingTimeConstant=.2;mic.connect(an2);
 }
 
 /* ---------- breath analysis ---------- */
-const fd=new Float32Array(1024);
+const fd=new Float32Array(1024),pw=d=>Math.pow(10,d/10);
+function band(a,b){let sp=0,sl=0,n=0;for(let i=a;i<=b;i++){const d=Math.max(fd[i],-140);sp+=pw(d);sl+=d;n++}const m=sp/n+1e-14;return{db:10*Math.log10(m),fl:pw(sl/n)/m}}
 function breath(dt){
- let lvl=-140,x=0;
- if(an2){an2.getFloatFrequencyData(fd);const bw=ac.sampleRate/2048,lo=Math.round(S.hp/bw),hi=Math.min(1023,Math.round(9000/bw));
-  let sp=0,sl=0,k=0;for(let i=lo;i<=hi;i++){const d=Math.max(fd[i],-140);sp+=Math.pow(10,d/10);sl+=d;k++}
-  lvl=10*Math.log10(sp/k+1e-14);const flat=Math.pow(10,(sl/k)/10)/(sp/k+1e-14);
-  if(calS){calS.push(lvl);const t=(performance.now()-calT)/1000;$('#msg').textContent='校正中… '+Math.max(0,1.5-t).toFixed(1)+'s';
-   if(t>1.5){S.floor=calS.reduce((a,b)=>a+b)/calS.length;calS=null;save();$('#msg').textContent='ノイズフロア '+S.floor.toFixed(1)+' dB を記録';fl()}}
-  const span=24/S.sens;raw=cl((lvl-S.floor)/(S.thr+span));
-  x=cl((lvl-S.floor-S.thr)/span)*cl((flat-.2)/.35); /* 息=広帯域ノイズ(平坦度高)を優先、声や楽音は減衰 */
+ let x=0,flat=0;raw=0;
+ if(an2){
+  an2.getFloatFrequencyData(fd);const bw=ac.sampleRate/2048,b=f=>Math.round(f/bw);
+  const L=band(1,Math.max(2,b(140))),M=band(b(200),b(1500)),H=band(b(S.hp),Math.min(1023,b(9000)));
+  if(nfH===null){nfH=S.floor;nfL=S.floorL}
+  if(calS){calS.push([H.db,L.db]);const t=(performance.now()-calT)/1000;$('#msg').textContent='ノイズ校正中… 静かに '+Math.max(0,1.5-t).toFixed(1)+'s';
+   if(t>1.5){S.floor=nfH=calS.reduce((a,v)=>a+v[0],0)/calS.length;S.floorL=nfL=calS.reduce((a,v)=>a+v[1],0)/calS.length;calS=null;save();$('#msg').textContent='校正完了。上部マイクに息を吹きかけてください';fl()}}
+  const dH=H.db-nfH,dL=L.db-nfL,span=24/S.sens,w=S.lw;
+  /* 衝撃音(コツン)：全帯域が1フレームで急上昇 → 0.3秒無視 */
+  const tot=H.db+L.db*.5;if(prev!==null&&tot-prev>14)impact=.3;prev=tot;
+  /* 擦れ(高域乱流)を主成分、風圧(低域)を補助。平坦度で声・音楽(調波的)を除外 */
+  const c=dH*(1-.4*w)+dL*.4*w,press=(1-w)+w*cl(dL/(S.thr+3));
+  flat=Math.min(cl((M.fl-.15)/.25),cl((H.fl-.15)/.25));
+  raw=cl(Math.max(0,c)/(S.thr+span));x=cl((c-S.thr)/span)*flat*press;
+  if(!gate&&impact<=0&&!calS){const kH=cl(dt/(H.db<nfH?1:8)),kL=cl(dt/(L.db<nfL?1:8));nfH=cl(nfH+(H.db-nfH)*kH,S.floor-8,S.floor+8);nfL=cl(nfL+(L.db-nfL)*kL,S.floorL-8,S.floorL+8)}
+  if(document.body.classList.contains('editing')&&!(fr++%8))$('#lv').textContent='高域 +'+dH.toFixed(0)+'dB　低域 +'+dL.toFixed(0)+'dB　息らしさ '+(flat*100|0)+'%　'+(gate?'● 検出中':'○ 待機');
  }
  x=Math.max(x,manual);
- if(!gate&&x>.06)gate=true;else if(gate&&x<.02)gate=false;if(!gate)x=0;
- hold=x>0?hold+dt:0;if(hold<.06)x=0; /* 60ms未満の突発音は無視 */
- const at=.04+.25*S.sm,rl=.15+.7*S.sm,tc=x>env?at:rl;env+=(x-env)*(1-Math.exp(-dt/tc));
+ /* ゲート：立ち上がり80ms持続で開く／120ms下回って閉じる(デバウンス) */
+ if(impact>0){impact-=dt;x=0;hold=0}
+ if(!gate){hold=x>.07?hold+dt:0;if(hold>.08){gate=true;hang=0}else x=0}
+ else if(x<.025){hang+=dt;if(hang>.12){gate=false;hold=0;x=0}}else hang=0;
+ const at=.03+.2*S.sm,rl=.12+.55*S.sm,tc=x>env?at:(gate?rl:rl*.45);env+=(x-env)*(1-Math.exp(-dt/tc));
+ if(env<.002)env=0;
  if(ac&&master){const t=ac.currentTime;master.gain.setTargetAtTime(Math.pow(env,1.4)*.9,t,.03);lp.frequency.setTargetAtTime(320+env*3400,t,.05)}
 }
 
@@ -143,12 +156,11 @@ function strip(){const el=$('#strip');el.innerHTML='';const e=[S.min,...S.b,S.ma
  for(let i=0;i<S.n;i++){const d=document.createElement('div');d.style.flex=Math.max(.4,e[i+1]-e[i]);d.style.background=S.z[i].col;d.textContent=i+1;d.id='sz'+i;el.append(d)}el.append(nd);mark()}
 function mark(){for(let i=0;i<S.n;i++)$('#sz'+i)?.classList.toggle('on',i===cur);
  const z=S.z[cur];$('#chord').textContent=NN[z.root]+Q[z.q][0];$('#sub').textContent=voicing(z).slice(1).map(nm).join(' · ')+'　'+IV[z.inv]}
-function fl(){$('#fl').textContent='ノイズフロア: '+S.floor.toFixed(1)+' dB'}
+function fl(){$('#fl').textContent='ノイズフロア 高域 '+S.floor.toFixed(1)+' / 低域 '+S.floorL.toFixed(1)+' dB'}
 const opt=(arr,v)=>arr.map(([k,l])=>`<option value="${k}"${k==v?' selected':''}>${l}</option>`).join('');
 function edit(){
  $('#nseg').innerHTML=[2,3,4,5,6,7,8].map(n=>`<button data-n="${n}" class="${n==S.n?'on':''}">${n}</button>`).join('');
- $('#aseg').querySelectorAll('button').forEach(b=>b.classList.toggle('on',b.dataset.ax==S.axis));
- for(const k of['min','max','thr','sens','hp','sm']){document.querySelector(`[data-a=${k}]`).value=S[k];$('#o-'+k).textContent=S[k]}
+ for(const k of['min','max','thr','sens','hp','lw','sm']){document.querySelector(`[data-a=${k}]`).value=S[k];$('#o-'+k).textContent=S[k]}
  $('#zones').innerHTML=S.z.slice(0,S.n).map((z,i)=>`<div class="zr" style="--c:${z.col}"><b>${i+1}</b><input type="color" data-a="col" data-i="${i}" value="${z.col}">
  <select data-a="root" data-i="${i}">${opt(NN.map((n,k)=>[k,n]),z.root)}</select>
  <select data-a="q" data-i="${i}">${opt(Object.entries(Q).map(([k,v])=>[k,v[0]||'maj']),z.q)}</select>
@@ -161,14 +173,13 @@ document.addEventListener('input',e=>{const t=e.target,a=t.dataset.a,i=+t.datase
  else if(a=='root'||a=='inv'){S.z[i][a]=+t.value;mark();if(i==cur&&ac)setChord(cur)}
  else if(a=='q'){S.z[i].q=t.value;mark();if(i==cur&&ac)setChord(cur)}
  else if(a=='b'){const v=cl(+t.value,i?S.b[i-1]:S.min,i<S.b.length-1?S.b[i+1]:S.max);S.b[i]=v;t.value=v;$('#bo'+i).textContent=v+'°';strip()}
- else if(['min','max','thr','sens','hp','sm'].includes(a)){S[a]=+t.value;$('#o-'+a).textContent=t.value;if(a=='hp'&&hpf)hpf.frequency.value=S.hp;
+ else if(['min','max','thr','sens','hp','lw','sm'].includes(a)){S[a]=+t.value;$('#o-'+a).textContent=t.value;if(a=='hp'&&hpf)hpf.frequency.value=S.hp;
   if(a=='min'||a=='max'){S.b=S.b.map(b=>cl(b,S.min,S.max));strip()}}
  save()});
 document.addEventListener('change',e=>{if(['min','max'].includes(e.target.dataset.a))edit()});
 document.addEventListener('click',e=>{const t=e.target.closest('button');if(!t)return;
  if(t.dataset.m){document.body.classList.toggle('editing',t.dataset.m=='edit');$('#mode').querySelectorAll('button').forEach(b=>b.classList.toggle('on',b==t));if(t.dataset.m=='edit')edit()}
  else if(t.dataset.n){S.n=+t.dataset.n;even();cur=Math.min(cur,S.n-1);edit();save()}
- else if(t.dataset.ax){S.axis=t.dataset.ax;edit();save()}
  else if(t.dataset.a=='even'){even();edit();save()}
  else if(t.dataset.a=='zero'){S.off+=ang;ang=0;save()}
  else if(t.dataset.a=='cal'){if(!an2){$('#msg').textContent='先に START でマイクを許可してください';return}calS=[];calT=performance.now()}});
@@ -179,9 +190,9 @@ $('#go').onclick=async()=>{
  try{if(typeof DeviceOrientationEvent!=='undefined'&&DeviceOrientationEvent.requestPermission){const r=await DeviceOrientationEvent.requestPermission();if(r!=='granted')msg.push('傾きセンサー未許可')}}catch(e){msg.push('傾きセンサー不可')}
  try{if(!ac)await initAudio();await ac.resume()}catch(e){msg.push('オーディオ初期化失敗')}
  try{await initMic()}catch(e){msg.push('マイク不可（スペースキー長押しで息を代用）')}
- wl();b.textContent=an2?'● 演奏中':'● 演奏中（マイクなし）';$('#msg').textContent=msg.join(' / ')||'息を吹きかけて演奏。周囲が騒がしければ編集モードでノイズ校正';started=true;
+ if(an2){calS=[];calT=performance.now()}wl();b.textContent=an2?'● 演奏中':'● 演奏中（マイクなし）';$('#msg').textContent=msg.join(' / ')||'スマホ上部のマイクに息を吹きかけて演奏';started=true;
 };
-addEventListener('deviceorientation',e=>{const v=e[S.axis];if(v!=null){sensor=true;ang=v-S.off}});
+addEventListener('deviceorientation',e=>{const v=e.gamma;if(v!=null){sensor=true;ang=v-S.off}});
 addEventListener('mousemove',e=>{if(!sensor&&started)ang=S.min+(S.max-S.min)*e.clientX/innerWidth});
 addEventListener('keydown',e=>{if(e.code=='Space'){manual=1;e.preventDefault()}});addEventListener('keyup',e=>{if(e.code=='Space')manual=0});
 let wk;async function wl(){try{wk=await navigator.wakeLock.request('screen')}catch(e){}}
